@@ -42,6 +42,8 @@ import { utf8, fromUtf8 } from "./pyjson.js";
 import { parseLibJson, dumpLibJson } from "./store/libjson.js";
 
 const REFRESH_MS = 5000;
+const PREFETCH_PARALLEL = 8;           // parallel blob reads after a listing (browsers allow 6 or more per host over HTTP/2)
+const PREFETCH_MAX = 512 * 1024;       // only small files are fetched ahead
 const BIG = 1024 * 1024;          // above this a write goes through the git data API
 const MAX_TRIES = 8;
 
@@ -123,6 +125,7 @@ export class GitHubFS {
     this.view = new Map();     // path -> {sha?|local, size, mtime}: what the page sees (remote + queue)
     this.dirs = new Set();     // folders made with mkdirp that hold no file yet
     this.cache = new Map();    // blob sha -> Uint8Array
+    this._inflight = new Map(); // blob sha -> Promise of its bytes, while a request is on its way
     this.served = new Map();   // path -> what the page last read: {sha, data?} or {local: queued change id}
     this.queue = [];           // [{id, op: "put"|"del", path, data?}], oldest first; mirrored in IndexedDB
     this.loadedAt = 0;
@@ -206,6 +209,7 @@ export class GitHubFS {
         this.remote = remote;
         this.loadedAt = Date.now();
         this._rebuildView();
+        this._prefetch();
         this._emit({ online: true });
       } finally { this._refreshP = null; }
     })();
@@ -458,11 +462,28 @@ export class GitHubFS {
     return /\.marks\.json$/.test(path) ? mergeMarksFiles : path === "library.json" ? mergeLibraryFiles : null;
   }
   // ---- reading ---------------------------------------------------------------------------------
-  async _blob(sha) {
-    if (this.cache.has(sha)) return this.cache.get(sha);
-    const bytes = await this._call("GET", `git/blobs/${sha}`, { raw: true });
-    this.cache.set(sha, bytes);
-    return bytes;
+  _blob(sha) {
+    if (this.cache.has(sha)) return Promise.resolve(this.cache.get(sha));
+    // one request per blob, shared: the app reads files one after another, and a prefetch may already be on its way
+    if (this._inflight.has(sha)) return this._inflight.get(sha);
+    const p = this._call("GET", `git/blobs/${sha}`, { raw: true })
+      .then((bytes) => { this.cache.set(sha, bytes); return bytes; })
+      .finally(() => this._inflight.delete(sha));
+    this._inflight.set(sha, p);
+    return p;
+  }
+  /** Fetch the small JSON files (library.json, marks, settings) in parallel after a file listing. The app reads them
+   *  one after another at startup, about 0.4 s each on real GitHub (37 files took 15 s, Dec 20), so it waited with a
+   *  blank list. Old copies under history/ and _deleted/ are skipped. */
+  _prefetch() {
+    const todo = [];
+    for (const [p, r] of this.remote) {
+      if (!/\.json$/.test(p) || /^(history|_deleted)\//.test(p) || r.size > PREFETCH_MAX || this.cache.has(r.sha)) continue;
+      todo.push(r.sha);
+    }
+    let i = 0;
+    const worker = async () => { while (i < todo.length) { const sha = todo[i++]; try { await this._blob(sha); } catch (_) {} } };
+    for (let k = 0; k < PREFETCH_PARALLEL; k++) worker();
   }
   _isDir(p) {
     if (this.dirs.has(p)) return true;
