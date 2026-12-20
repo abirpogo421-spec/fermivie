@@ -44,6 +44,7 @@ import { parseLibJson, dumpLibJson } from "./store/libjson.js";
 const REFRESH_MS = 5000;
 const PREFETCH_PARALLEL = 8;           // parallel blob reads after a listing (browsers allow 6 or more per host over HTTP/2)
 const PREFETCH_MAX = 512 * 1024;       // only small files are fetched ahead
+const CACHE_MAX = 100 * 1024 * 1024;   // files kept in this browser's copy (PDFs too; GitHub's blob limit)
 const BIG = 1024 * 1024;          // above this a write goes through the git data API
 const MAX_TRIES = 8;
 
@@ -126,6 +127,8 @@ export class GitHubFS {
     this.dirs = new Set();     // folders made with mkdirp that hold no file yet
     this.cache = new Map();    // blob sha -> Uint8Array
     this._inflight = new Map(); // blob sha -> Promise of its bytes, while a request is on its way
+    this.cacheDb = `pm-gh-cache:${owner}/${repo}:${branch}`; // this browser's copy: file list and blobs by sha
+    this.headCommit = null;     // the branch commit the file list was read at
     this.served = new Map();   // path -> what the page last read: {sha, data?} or {local: queued change id}
     this.queue = [];           // [{id, op: "put"|"del", path, data?}], oldest first; mirrored in IndexedDB
     this.loadedAt = 0;
@@ -181,6 +184,16 @@ export class GitHubFS {
   async open() {
     this.state.lastError = "";
     await this._loadQueue();
+    // A saved copy opens the library at once; GitHub is checked in the background (one call if nothing changed).
+    const saved = await this._cget("meta", "tree").catch(() => null);
+    if (saved && saved.remote) {
+      this.remote = new Map(saved.remote); this.headCommit = saved.commit; this.loadedAt = Date.now();
+      this._rebuildView();
+      this.refresh(true).catch(() => this._emit({ online: false }));
+      if (globalThis.addEventListener) globalThis.addEventListener("online", this._onOnline);
+      this.kick();
+      return this;
+    }
     try { await this.refresh(true); }
     catch (e) { if (!(e instanceof Offline)) throw this._fsErr(e, ""); this._rebuildView(); this._emit({ online: false }); }
     if (globalThis.addEventListener) globalThis.addEventListener("online", this._onOnline);
@@ -198,7 +211,10 @@ export class GitHubFS {
     if (this._refreshP) return this._refreshP;
     this._refreshP = (async () => {
       try {
-        const j = await this._call("GET", `git/trees/${encodeURIComponent(this.branch)}?recursive=1`);
+        const ref = await this._call("GET", `git/ref/heads/${encodeURIComponent(this.branch)}`);
+        const commit = ref.object && ref.object.sha;
+        if (commit && commit === this.headCommit) { this.loadedAt = Date.now(); this._emit({ online: true }); return; }
+        const j = await this._call("GET", `git/trees/${commit || encodeURIComponent(this.branch)}?recursive=1`);
         const pre = this.root ? this.root + "/" : "";
         const remote = new Map();
         for (const e of j.tree || []) {
@@ -207,7 +223,9 @@ export class GitHubFS {
         }
         if (j.truncated) console.warn("Fermivie GitHub: the file list was truncated by GitHub (over 100,000 files).");
         this.remote = remote;
+        this.headCommit = commit || null;
         this.loadedAt = Date.now();
+        this._cput("meta", "tree", { commit: this.headCommit, remote: [...remote] }).catch(() => {});
         this._rebuildView();
         this._prefetch();
         this._emit({ online: true });
@@ -230,6 +248,34 @@ export class GitHubFS {
   }
   async _fresh() {
     try { await this.refresh(); } catch (e) { if (!(e instanceof Offline)) throw this._fsErr(e, ""); }
+  }
+
+  // ---- this browser's copy (IndexedDB "pm-gh-cache:...": store "meta" holds the file list, "blobs" file bytes by sha)
+  _cdb() {
+    if (!this._cdbP) {
+      this._cdbP = new Promise((res, rej) => {
+        if (!globalThis.indexedDB) return rej(new Error("no IndexedDB"));
+        const r = indexedDB.open(this.cacheDb, 1);
+        r.onupgradeneeded = () => { r.result.createObjectStore("meta"); r.result.createObjectStore("blobs"); };
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+      });
+    }
+    return this._cdbP;
+  }
+  async _cget(store, key) {
+    const db = await this._cdb();
+    return new Promise((res, rej) => {
+      const q = db.transaction(store, "readonly").objectStore(store).get(key);
+      q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+    });
+  }
+  async _cput(store, key, val) {
+    const db = await this._cdb();
+    return new Promise((res, rej) => {
+      const tx = db.transaction(store, "readwrite"); tx.objectStore(store).put(val, key);
+      tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error);
+    });
   }
 
   // ---- the saved queue (IndexedDB, store "ops", key = increasing id) ----------------------------
@@ -427,6 +473,8 @@ export class GitHubFS {
       this._headTreeFiles = new Map([...theirs].filter(([p]) => !p.startsWith(pre)));
       for (const [p, v] of remote) this._headTreeFiles.set(pre + p, v);
       for (const op of ops) if (op.op === "put") await this._landed(op, this.remote.get(op.path).sha, dataOf.get(op));
+      this.headCommit = newHead;   // this browser's copy follows our own commit, so a reopen starts from it
+      this._cput("meta", "tree", { commit: newHead, remote: [...this.remote] }).catch(() => {});
       for (const op of batch) await this._dequeue(op);
       this._rebuildView();
       this.stats.commits = (this.stats.commits || 0) + (entries.length ? 1 : 0);
@@ -439,6 +487,7 @@ export class GitHubFS {
   async _landed(op, sha, bytes) {
     this.remote.set(op.path, { sha, size: bytes.length });
     this.cache.set(sha, bytes);
+    if (bytes.length <= CACHE_MAX) this._cput("blobs", sha, bytes).catch(() => {});
     const v = this.view.get(op.path);
     if (v && v.local === op.id) this.view.set(op.path, { sha, size: bytes.length, mtime: bytes === op.data ? v.mtime : Date.now() });
     const sv = this.served.get(op.path);
@@ -466,7 +515,11 @@ export class GitHubFS {
     if (this.cache.has(sha)) return Promise.resolve(this.cache.get(sha));
     // one request per blob, shared: the app reads files one after another, and a prefetch may already be on its way
     if (this._inflight.has(sha)) return this._inflight.get(sha);
-    const p = this._call("GET", `git/blobs/${sha}`, { raw: true })
+    const p = this._cget("blobs", sha).catch(() => null)
+      .then((kept) => kept ? new Uint8Array(kept) : this._call("GET", `git/blobs/${sha}`, { raw: true }).then((bytes) => {
+        if (bytes.length <= CACHE_MAX) this._cput("blobs", sha, bytes).catch(() => {});
+        return bytes;
+      }))
       .then((bytes) => { this.cache.set(sha, bytes); return bytes; })
       .finally(() => this._inflight.delete(sha));
     this._inflight.set(sha, p);
