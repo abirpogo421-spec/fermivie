@@ -10,7 +10,7 @@ import * as ui from "../ui.js";
 const { el, h } = ui;
 const QS = new URLSearchParams(location.search);
 const TEST_FS = QS.get("testfs") === "1";
-const TEST_STORAGE = ["opfs", "idb"].includes(QS.get("storage")) ? QS.get("storage") : "";
+const TEST_STORAGE = ["opfs", "idb", "github"].includes(QS.get("storage")) ? QS.get("storage") : "";
 const BROWSER_NAME = "Browser storage";
 const LIBRARY_FILE = "library.json";
 const PROFILE_FILE = "paper-marker-profile.json";
@@ -95,6 +95,38 @@ async function browserFs(kind) {
   }
   return new F.IdbFS("pm-web-library", { name: BROWSER_NAME, kind: "idb" });
 }
+/* ---------------------------------------------------------------- a private GitHub repository (fs_github.js)
+   The settings, token included, stay in this browser's localStorage under "pm-gh": {owner, repo, branch,
+   token, apiBase?}. One paste per device; nothing is written to the repository but the library itself. */
+const GH_KEY = "pm-gh";
+export function githubConfig() { try { return JSON.parse(localStorage.getItem(GH_KEY) || "null"); } catch (_) { return null; } }
+export function forgetGithub() { try { localStorage.removeItem(GH_KEY); } catch (_) {} }
+async function useGithub(cfg) {
+  const G = await import("./fs_github.js");
+  const fs = new G.GitHubFS({ owner: cfg.owner, repo: cfg.repo, branch: cfg.branch || "main", token: cfg.token,
+    apiBase: cfg.apiBase || "https://api.github.com", root: cfg.root || "" });
+  await fs.open();
+  window.__PM_GITHUB_FS__ = fs;         // the status line and tests read fs.status() here
+  return { fs, libraryId: `gh-${cfg.owner}-${cfg.repo}`, name: fs.name, kind: "github" };
+}
+async function askGithub() {
+  const old = githubConfig() || {};
+  const where = await ui.promptDialog({ title: "Library in a GitHub repository",
+    message: "The private repository that holds your library, as owner/name.", value: old.owner ? `${old.owner}/${old.repo}` : "",
+    placeholder: "owner/repository", ok: "Next" });
+  if (where == null) return null;
+  const m = /^\s*([\w.-]+)\/([\w.-]+)\s*$/.exec(where);
+  if (!m) throw new Error("Write the repository as owner/name.");
+  const token = await ui.promptDialog({ title: "Token for " + m[1] + "/" + m[2],
+    message: "Paste a fine-grained token with Contents read and write on this repository only. It stays in this browser.",
+    placeholder: "github_pat_...", ok: "Open Library" });
+  if (!token) return null;
+  const cfg = { owner: m[1], repo: m[2], branch: old.branch || "main", token: token.trim() };
+  const st = await useGithub(cfg);
+  localStorage.setItem(GH_KEY, JSON.stringify(cfg));
+  return st;
+}
+
 async function listFs(files) { const F = await fsMod(); return new F.ListFS(files); }
 // profile.openZip, not zip.js readZip: one oddly named entry (a\\b.txt, legal on a Mac) must not refuse the zip
 async function zipFs(file) { const P = await import("./profile.js"); return P.openZip(file); }
@@ -379,6 +411,12 @@ function runScreen({ saved = null, error = "", auto = null } = {}) {
       const r = await useSource(src);
       finish(r.st, summaryText(r.summary));
     });
+    const openGithub = () => run(async () => {
+      const st = await askGithub();
+      if (!st) return;
+      await remember("library", { kind: "github", name: st.name, id: st.libraryId });
+      finish(st);
+    });
     const loadMenu = (b) => ui.menu([
       { label: "Profile Folder…", action: () => loadFrom(chooseSourceFolder) },
       { label: "Zip File…", action: () => loadFrom(chooseZip) },
@@ -400,11 +438,13 @@ function runScreen({ saved = null, error = "", auto = null } = {}) {
       choice("Choose Folder…", chooseFolder, { primary: true, hint: "An empty folder starts a new library. A Fermivie library or profile folder opens as it is." });
       choice("Keep in This Browser", keepInBrowser, { hint: "Stored by this browser for this site. Download a copy from Settings > Profile now and then." });
       choice("Load Profile or Zip…", loadMenu);
+      choice("Use a GitHub Repository…", openGithub, { hint: "Your library in your own private repository, the same on every device." });
     } else {
       // 4. first visit, no folder support (Safari, Firefox)
       lede.textContent = "This browser can't open folders, so your library is kept in its storage for this site. Folders need Chrome, Edge or Arc.";
       choice("Open Library", keepInBrowser, { primary: true });
       choice("Load Profile or Zip…", loadMenu);
+      choice("Use a GitHub Repository…", openGithub, { hint: "Your library in your own private repository, the same on every device." });
     }
     showError(error);
     if (auto) run(() => afterPick(auto));
@@ -424,9 +464,15 @@ export async function chooseStorage({ failed = null, error = null } = {}) {
     if (isFolder && saved && saved.kind === "folder" && saved.handle) return runScreen({ saved, error: text });
     return runScreen({ error: text });
   }
+  if (TEST_STORAGE === "github") return useGithub(githubConfig() || {});
   if (TEST_STORAGE) return useBrowserStorage({ kind: TEST_STORAGE });
   if (TEST_FS && window.__PM_TEST_HANDLE__) return runScreen({ auto: window.__PM_TEST_HANDLE__ });
   const saved = await memGet("library");
+  // a GitHub library with its token on this device: no screen (a refused token brings the screen back)
+  if (saved && saved.kind === "github" && githubConfig()) {
+    try { return await useGithub(githubConfig()); }
+    catch (e) { console.warn(e); return runScreen({ error: problem(e) }); }
+  }
   // 5. a browser-storage library: no screen
   if (saved && (saved.kind === "opfs" || saved.kind === "idb")) {
     try { return await useBrowserStorage({ kind: saved.kind }); }
