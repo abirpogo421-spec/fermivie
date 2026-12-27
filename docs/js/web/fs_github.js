@@ -22,10 +22,11 @@
 // A file whose sha on GitHub is no longer the change's base was changed elsewhere: it is merged three ways
 // (base, theirs, ours) before the commit:
 //   *.marks.json   marks by id: a mark changed or added on one side only takes that side (a deletion counts
-//                  as a change); changed on both, the newer edit wins (edited/updated/modified/created time,
-//                  this device on a tie); a new mark whose number is taken gets the next free one; rev is one
+//                  as a change); changed on both, field by field, the newer edit winning a field both changed
+//                  (edited/updated/modified/created time, this device on a tie); a new mark whose number is taken gets the next free one; rev is one
 //                  more than the larger of the two.
-//   library.json   "items" by key and "projects" by id, the same way (this device wins a two-sided change).
+//   library.json   the same way field by field, down to each paper's versions (attachments), projects, tags and
+//                  mark types (this device wins a value both changed; of two times the later one stays).
 //   anything else  this device's copy is sent (notes, settings, marks.md: GitHub keeps the other version in
 //                  its history).
 // A deletion that meets a newer version of a marks file or library.json is dropped (theirs kept). Up to 8
@@ -39,7 +40,7 @@
 
 import { FsError, checkPath, cmpNames, readOnlyError, baseName } from "./fserror.js";
 import { utf8, fromUtf8 } from "./pyjson.js";
-import { parseLibJson, dumpLibJson } from "./store/libjson.js";
+import { parseLibJson, dumpLibJson, keysOf, assign, isFloat, markFloat, exactText, markExact } from "./store/libjson.js";
 
 const REFRESH_MS = 5000;
 const PREFETCH_PARALLEL = 8;           // parallel blob reads after a listing (browsers allow 6 or more per host over HTTP/2)
@@ -71,19 +72,21 @@ class Offline extends Error {}
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /** Three-way merge of keyed entries. base/theirs/ours: Map key -> value (undefined = absent). order: keys of
- *  theirs, then ours' new ones. pick(t, o) decides a two-sided change. Returns [[key, value]] in order. */
-function merge3(base, theirs, ours, pick) {
-  const keys = [...theirs.keys()];
-  for (const k of ours.keys()) if (!theirs.has(k)) keys.push(k);
+ *  theirs, then ours' new ones; with ourOrder, ours' order when only ours reordered. pick(t, o, key) decides a
+ *  two-sided change. Returns [[key, value]] in order. */
+function merge3(base, theirs, ours, pick, ourOrder = false) {
+  const [first, rest] = ourOrder && same([...theirs.keys()], [...base.keys()]) ? [ours, theirs] : [theirs, ours];
+  const keys = [...first.keys()];
+  for (const k of rest.keys()) if (!first.has(k)) keys.push(k);
   const out = [];
   for (const k of keys) {
     const b = base.get(k), t = theirs.get(k), o = ours.get(k);
     let v;
     if (same(o, b)) v = t;                       // only theirs changed (or nobody)
     else if (same(t, b)) v = o;                  // only ours changed
-    else if (t === undefined) v = o;             // they deleted, we changed: keep ours
-    else if (o === undefined) v = t;             // we deleted, they changed: keep theirs
-    else v = pick(t, o);
+    else if (t === undefined) v = onlyOpened(b, o) ? undefined : o;             // they deleted, we changed: keep ours
+    else if (o === undefined) v = onlyOpened(b, t) ? undefined : t;             // we deleted, they changed: keep theirs
+    else v = pick(t, o, k);
     if (v !== undefined) out.push([k, v]);
   }
   return out;
@@ -94,7 +97,12 @@ const byId = (list) => new Map((Array.isArray(list) ? list : []).filter((m) => m
 export function mergeMarksFiles(base, theirs, ours) {
   const stampOf = (m) => String(m.edited || m.updated || m.modified || m.created || "");
   const tm = byId(theirs?.marks), bm = byId(base?.marks);
-  const out = merge3(bm, tm, byId(ours?.marks), (t, o) => (stampOf(o) >= stampOf(t) ? o : t)).map(([, v]) => v);
+  const out = merge3(bm, tm, byId(ours?.marks), (t, o, id) => {
+    // field by field; the later edit wins a field both changed; the number stays as GitHub has it
+    const m = stampOf(o) >= stampOf(t) ? mergeDicts(bm.get(id), t, o) : mergeDicts(bm.get(id), o, t);
+    if (t.num !== undefined) m.num = t.num;
+    return m;
+  }).map(([, v]) => v);
   // a mark only ours added keeps its number unless another mark has it already
   const added = out.filter((m) => !tm.has(m.id) && !bm.has(m.id));
   const used = new Set(out.filter((m) => !added.includes(m)).map((m) => m.num));
@@ -104,12 +112,48 @@ export function mergeMarksFiles(base, theirs, ours) {
   return { ...theirs, ...ours, marks: out, rev };
 }
 
-/** Merge library.json three ways: items by key, projects by id (ours wins a two-sided change). */
+/** Merge library.json three ways, field by field down to single attachments, so a save made on an old copy only
+ *  brings its own changes and an entry added elsewhere stays. Unknown base (null): nothing is taken as deleted.
+ *  Ours wins a value both sides changed; of two times the later one stays. */
 export function mergeLibraryFiles(base, theirs, ours) {
-  const asMap = (o) => new Map(Object.entries(o && typeof o === "object" ? o : {}));
-  const items = Object.fromEntries(merge3(asMap(base?.items), asMap(theirs?.items), asMap(ours?.items), (t, o) => o));
-  const projects = merge3(byId(base?.projects), byId(theirs?.projects), byId(ours?.projects), (t, o) => o).map(([, v]) => v);
-  return { ...theirs, ...ours, items, projects };
+  return mergeDicts(base, theirs, ours);
+}
+/** A paper that was only looked at since is no change that brings it back. */
+const onlyOpened = (b, x) => isDict(b) && isDict(x) && "opened" in x && same({ ...b, opened: 0 }, { ...x, opened: 0 });
+const isDict = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const TIMES = new Set(["opened", "modified", "savedAt"]);
+const idOf = (m) => (isDict(m) ? m.key ?? m.id : undefined);
+const keyed = (list) => list.every((m) => idOf(m) !== undefined) && new Set(list.map(idOf)).size === list.length;
+const texts = (list) => list.every((m) => typeof m === "string");
+const list3 = (b, t, o, idf, pick) => {
+  const map = (l) => new Map((Array.isArray(l) ? l : []).map((m) => [idf(m), m]));
+  return merge3(map(b), map(t), map(o), pick, true).map(([, v]) => v);
+};
+function mergeDicts(base, theirs, ours) {
+  const b = isDict(base) ? base : {}, out = {};
+  const asMap = (d) => new Map(keysOf(d).map((k) => [k, d[k]]));
+  for (const [k, v] of merge3(asMap(b), asMap(theirs), asMap(ours), (t, o, key) => mergeValues(b[key], t, o, key), true)) {
+    assign(out, k, v);
+    if ([ours, theirs].some((d) => d[k] === v && isFloat(d, k))) markFloat(out, k);
+    const digits = [ours, theirs].map((d) => d[k] === v && exactText(d, k)).find(Boolean);
+    if (digits) markExact(out, k, digits);
+  }
+  // the version shown first has to be one that is still there
+  const has = (k) => out.attachments.some((a) => a && a.key === k);
+  if (Array.isArray(out.attachments) && out.primary && !has(out.primary)) {
+    const p = [theirs.primary, ours.primary, b.primary].find(has);
+    if (p) out.primary = p;
+  }
+  return out;
+}
+function mergeValues(b, t, o, key) {
+  if (isDict(t) && isDict(o)) return mergeDicts(b, t, o);
+  if (Array.isArray(t) && Array.isArray(o)) {
+    if (keyed(t) && keyed(o)) return list3(b, t, o, idOf, (x, y, id) => mergeDicts((Array.isArray(b) ? b : []).find((m) => idOf(m) === id), x, y));
+    if (texts(t) && texts(o)) return list3(b, t, o, (m) => m, (x, y) => y);
+  }
+  if (TIMES.has(key) && typeof t === "string" && typeof o === "string") return t > o ? t : o;
+  return o;
 }
 
 export class GitHubFS {
@@ -128,6 +172,7 @@ export class GitHubFS {
     this.cache = new Map();    // blob sha -> Uint8Array
     this._inflight = new Map(); // blob sha -> Promise of its bytes, while a request is on its way
     this.cacheDb = `pm-gh-cache:${owner}/${repo}:${branch}`; // this browser's copy: file list and blobs by sha
+    this._there = new Set();         // shas of blobs GitHub has: in a file list, or sent before
     this.headCommit = null;     // the branch commit the file list was read at
     this.served = new Map();   // path -> what the page last read: {sha, data?} or {local: queued change id}
     this.queue = [];           // [{id, op: "put"|"del", path, data?}], oldest first; mirrored in IndexedDB
@@ -232,6 +277,10 @@ export class GitHubFS {
       } finally { this._refreshP = null; }
     })();
     return this._refreshP;
+  }
+  /** Asks GitHub for the newest list. -> false when it can't be reached */
+  async latest() {
+    try { await this.refresh(true); return true; } catch (e) { if (e instanceof Offline) return false; throw this._fsErr(e, ""); }
   }
   // the view = GitHub's files, then every queued change on top, in order
   _rebuildView() {
@@ -395,7 +444,7 @@ export class GitHubFS {
     const last = new Map();
     for (const op of batch) last.set(op.path, op);
     const ops = [...last.values()];
-    const dataOf = new Map(ops.map((op) => [op, op.data]));
+    const dataOf = new Map(ops.map((op) => [op, op.data])), there = this._there;
     for (let tries = 0; tries < MAX_TRIES; tries++) {
       // fast path: the head this device committed last is still the head (one device saving): no reads, 3 calls.
       // If another device moved the branch, the PATCH fails and the next round reads the new head.
@@ -410,7 +459,9 @@ export class GitHubFS {
         tj = await this._call("GET", `git/trees/${head}?recursive=1`);
         for (const e of tj.tree || []) if (e.type === "blob") theirs.set(e.path, { sha: e.sha, size: e.size });
       }
+      const parse = async (s) => (s ? parseLibJson(fromUtf8(await this._blob(s))) : null);
       const entries = [], skip = new Set();
+      for (const { sha } of theirs.values()) there.add(sha);
       for (const op of ops) {
         const full = this._full(op.path), cur = theirs.get(full), curSha = cur ? cur.sha : null;
         const baseSha = op.base !== undefined ? op.base : (this.remote.get(op.path)?.sha || null);
@@ -422,9 +473,8 @@ export class GitHubFS {
           continue;
         }
         let data = op.data;
-        if (cur && curSha !== baseSha && merger) {
+        if (cur && (curSha !== baseSha || op.baseData) && merger) {
           try {
-            const parse = async (s) => (s ? parseLibJson(fromUtf8(await this._blob(s))) : null);
             const base = op.baseData ? parseLibJson(fromUtf8(op.baseData)) : await parse(baseSha).catch(() => null);
             data = dumpLibJson(merger(base, await parse(curSha), parseLibJson(fromUtf8(op.data))));
             this.state.conflictsMerged++;
@@ -435,10 +485,12 @@ export class GitHubFS {
         if (data.length <= BIG) { try { text = fromUtf8(data); } catch (_) { text = null; } }
         if (text !== null) entries.push({ path: full, mode: "100644", type: "blob", content: text });
         else {
-          const blob = await this._call("POST", "git/blobs", { body: { content: b64(data), encoding: "base64" } });
-          entries.push({ path: full, mode: "100644", type: "blob", sha: blob.sha });
+          const sha = await gitBlobSha(data);         // a moved file, or a second try: GitHub has it already
+          if (!there.has(sha)) { await this._call("POST", "git/blobs", { body: { content: b64(data), encoding: "base64" } }); there.add(sha); }
+          entries.push({ path: full, mode: "100644", type: "blob", sha });
         }
       }
+      await this._keepFiles(ops, dataOf, theirs, entries, skip);
       let newHead = head, newTree = tj.sha;
       if (entries.length) {
         const tree = await this._call("POST", "git/trees", { body: { base_tree: tj.sha, tree: entries } });
@@ -481,6 +533,29 @@ export class GitHubFS {
       return;
     }
     throw new Error(`Gave up saving after ${MAX_TRIES} tries: the branch kept moving.`);
+  }
+  /** One side deleted a paper and the other changed it: it stays, so its files stay too. */
+  async _keepFiles(ops, dataOf, theirs, entries, skip) {
+    const op = ops.find((o) => o.path === "library.json" && o.op === "put");
+    if (!op || dataOf.get(op) === op.data) return;                      // nothing was merged
+    const items = parseLibJson(fromUtf8(dataOf.get(op))).items || {}, ours = parseLibJson(fromUtf8(op.data)).items || {};
+    const stays = (path) => { const [top, key] = path.split("/"); return top === "items" && key in items && key; };
+    for (const o of ops) {                                               // deleted here
+      if (o.op !== "del" || !stays(o.path) || stays(o.path) in ours || skip.has(o)) continue;
+      skip.add(o);
+      entries.splice(entries.findIndex((e) => e.path === this._full(o.path)), 1);
+    }
+    const here = (p) => p.slice(this.root ? this.root.length + 1 : 0), written = new Set(ops.map((o) => o.path)), kept = new Set(), away = new Map();
+    for (const full of theirs.keys()) {                                  // deleted there: its files lie in _deleted/<time>_<key>/
+      const [top, folder, ...rest] = here(full).split("/"), key = /^\d+_\d+_(.+?)(?:_\d+)?$/.exec(folder)?.[1];
+      if (top === "items" && !written.has(here(full))) kept.add(folder);
+      if (top === "_deleted" && key in items && key in ours && rest.join("/") !== "item.json") away.set(`items/${key}/${rest.join("/")}`, theirs.get(full));      // the latest folder comes last
+    }
+    for (const [path, { sha, size }] of away) {
+      if (kept.has(path.split("/")[1]) || written.has(path)) continue;
+      entries.push({ path: this._full(path), mode: "100644", type: "blob", sha });
+      theirs.set(this._full(path), { sha, size });
+    }
   }
   // Later changes to the same path, queued while this one was on its way, were made on top of this one: their
   // base becomes the landed sha, and if the landed copy was a merge, the merge is carried into them.
@@ -553,7 +628,7 @@ export class GitHubFS {
     return new FsError(e.message || String(e), { code: "io", path, cause: e });
   }
 
-  async readBytes(path) {
+  async readBytes(path, note = true) {
     const p = checkPath(path).join("/");
     await this._fresh();
     const v = this.view.get(p);
@@ -563,11 +638,11 @@ export class GitHubFS {
     }
     if (v.local) {
       const q = this.queue.find((x) => x.id === v.local);
-      if (q) { this.served.set(p, { local: q.id }); return q.data.slice(); }
+      if (q) { if (note) this.served.set(p, { local: q.id }); return q.data.slice(); }
     }
     try {
       const b = await this._blob(v.sha);
-      this.served.set(p, { sha: v.sha });
+      if (note) this.served.set(p, { sha: v.sha });
       return b.slice();
     } catch (e) {
       // offline and GitHub has a newer copy this device never read: give the copy it read last (its changes
@@ -659,7 +734,8 @@ export class GitHubFS {
   async copy(src, dst) {
     if (this.readOnly) throw readOnlyError(dst);
     checkPath(dst);
-    const b = await this.readBytes(src);
+    // a backup copy is not the page's own read: the version its next save is based on stays the one it read
+    const b = await this.readBytes(src, false);
     if (b === null) throw new FsError("No such file", { code: "not-found", path: src });
     await this.write(dst, b);
   }

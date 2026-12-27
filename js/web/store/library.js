@@ -44,6 +44,8 @@ import {
 const DIRS = ["items", "projects", "history", "_deleted"];
 const VERSION_END = new RegExp(`v[${py.DIGIT_CLASS}]+$`, "u"); // re.sub(r"v\d+$", "", ...) on stripped text
 const zeroCounts = () => ({ question: 0, remark: 0, explain: 0, total: 0 });
+/** What tells a paper from others. */
+const identityOf = (meta) => String(meta?.doi || meta?.arxiv || meta?.title || "").trim().toLowerCase();
 /** it.get("attachments", []) iterated as Python does (no `or []`). */
 const atts = (it) => py.iterStrict(py.pg(it, "attachments", []));
 
@@ -217,11 +219,13 @@ export class Library {
   }
 
   /** reserved: the item keys running imports hold (read from reserve.js when not given). */
-  async _uniqueKey(lib, base, reserved = null) {
+  async _uniqueKey(lib, base, reserved = null, identity = "") {
     base = (typeof base === "string" ? base : "").replace(/[^a-z0-9]/gu, "") || "anonnd";
     base = py.cpSlice(base, 0, 60);
     const taken = new Set([...Object.keys(lib.items), ...(reserved ?? (await R.reservedKeys(this.libraryId)))]);
     const free = async (k) => !taken.has(k) && !(await this._exists(`items/${k}`));
+    // offline, another device may give this key to another paper: then it carries what tells the papers apart
+    if (identity && this.fs.kind === "github" && !(await this.fs.latest())) base += (await sha256Hex(utf8(identity))).slice(0, 6);
     if (await free(base)) return base;
     for (const c of "bcdefghijklmnopqrstuvwxyz") if (await free(base + c)) return base + c;
     let n = 2;
@@ -290,7 +294,7 @@ export class Library {
       if (!this.projectIds(lib).has(project)) throw bad("That project does not exist.");
       projects = [project];
     }
-    const k = py.truthy(key) ? key : await this._uniqueKey(lib, citekey(itemMeta(cleanMeta(meta))));
+    const k = py.truthy(key) ? key : await this._uniqueKey(lib, citekey(itemMeta(cleanMeta(meta))), null, identityOf(meta));
     py.hashable(k);
     if (py.has(lib.items, k)) throw bad(`Key ${py.repr(k)} is already used.`);
     const it = newItem(k, meta, projects, tags ?? []);
@@ -312,7 +316,7 @@ export class Library {
         if (!py.isDict(e) || !py.isDict(py.pg(e, "meta"))) throw bad("meta must be an object.");
         const projects = py.pg(e, "projects") ?? [];
         if (!Array.isArray(projects) || projects.some((p) => !ids.has(p))) throw bad("That project does not exist.");
-        const k = await this._uniqueKey(lib, citekey(itemMeta(cleanMeta(e.meta))));
+        const k = await this._uniqueKey(lib, citekey(itemMeta(cleanMeta(e.meta))), null, identityOf(e.meta));
         const it = newItem(k, e.meta, [...new Set(projects)], py.pg(e, "tags") || []);
         await this.fs.mkdirp(this.itemDir(k));
         assign(lib.items, k, it);
@@ -341,7 +345,7 @@ export class Library {
           const bytes = await toBytes(e.data);
           const sha = await sha256Hex(bytes);
           if (atts(it).some((a) => py.eq(py.pg(a, "sha256"), sha))) throw new StoreError(409, "That PDF is already attached to this paper.", { duplicate: true });
-          const att = await this._newAttKey(it, e.label || "", null);
+          const att = await this._newAttKey(it, e.label || "", null, sha);
           const a = { key: att, label: e.label ? e.label : att, file: `${att}.pdf`, source: "file", url: "", added: nowIso(), bytes: bytes.length, sha256: sha, pages: 0 };
           if (!py.has(it, "attachments")) assign(it, "attachments", []);
           it.attachments.push(a);
@@ -591,7 +595,7 @@ export class Library {
         if (dup) break;
       }
       if (dup) return [null, dup];
-      return [await this._uniqueKey(lib, baseKey, reserved), null];
+      return [await this._uniqueKey(lib, baseKey, reserved, [...ids].sort()[0] || baseKey), null];
     });
   }
 
@@ -600,7 +604,9 @@ export class Library {
   }
 
   // ---- attachments ------------------------------------------------------------------------------
-  async _newAttKey(it, label = "", prefer = null) {
+  /** `sha`: of the PDF. In a GitHub repository two devices may add a PDF under one label before either has sent it,
+   *  so there the name carries a piece of it. */
+  async _newAttKey(it, label = "", prefer = null, sha = "") {
     const keys = new Set(atts(it).map((a) => py.req(a, "key")));
     const d = `items/${py.str(py.req(it, "key"))}`;
     if (py.truthy(prefer) && rx(ATT_RE, prefer) && !keys.has(prefer) && !(await this._exists(`${d}/${prefer}.pdf`))) {
@@ -609,6 +615,7 @@ export class Library {
     if (!keys.size && !(await this._exists(`${d}/main.pdf`))) return "main";
     let base = slug(label, 24) || "pdf";
     if (WINDOWS_RESERVED.has(base)) base += "-pdf"; // con.pdf, aux.pdf ... are devices on Windows
+    if (this.fs.kind === "github" && sha) base += "-" + sha.slice(0, 6);
     let k = base, n = 2;
     while (keys.has(k) || (await this._exists(`${d}/${k}.pdf`)) || (await this._exists(`${d}/${k}.marks.json`))) {
       k = `${base}-${n}`;
@@ -636,7 +643,7 @@ export class Library {
     for (const a of atts(it)) {
       if (py.eq(py.pg(a, "sha256"), sha)) throw new StoreError(409, "That PDF is already attached to this paper.", { duplicate: true });
     }
-    const att = await this._newAttKey(it, label, prefer);
+    const att = await this._newAttKey(it, label, prefer, sha);
     const dest = `${this.itemDir(key)}/${att}.pdf`;
     await this.fs.write(dest, bytes);
     const st = await this.fs.stat(dest);
