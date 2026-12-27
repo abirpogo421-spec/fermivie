@@ -15,12 +15,12 @@
 // Writing: write() changes the page's own view at once and appends the change to a queue kept in IndexedDB
 // (so a closed tab or a lost network loses nothing), then returns. About 1 s after the last change
 // (flushDelayMs) the whole queue goes to GitHub as ONE commit through the git data API (see "flushing"
-// below: 5 calls, plus one per binary file). Each queued change keeps its BASE sha, the version of the file
-// this device had when the change was made (so an edit made offline, or before a later refresh, is never
-// sent as if it were made on the newer copy). A later change to the same path supersedes an earlier queued
-// one and keeps its base. Files up to 100 MB (GitHub's blob limit).
-// A file whose sha on GitHub is no longer the change's base was changed elsewhere: it is merged three ways
-// (base, theirs, ours) before the commit:
+// below: 5 calls, plus one per binary file). Files up to 100 MB (GitHub's blob limit).
+// A queued change to a file that can be merged keeps the copy the page made it on (`made`) beside the new one
+// (`data`): the two together say what was done. What the page sees, and what a save sends, is always the same
+// sum: GitHub's newest copy with the queued changes done to it in order (_sum). So nothing has to be rewritten
+// when a save lands or another device saves. Where GitHub's copy is still the one a change was made on, the
+// sum is the new copy as it is; else it is a merge of three (made, theirs, ours):
 //   *.marks.json   marks by id: a mark changed or added on one side only takes that side (a deletion counts
 //                  as a change); changed on both, field by field, the newer edit winning a field both changed
 //                  (edited/updated/modified/created time, this device on a tie); a new mark whose number is taken gets the next free one; rev is one
@@ -29,8 +29,11 @@
 //                  mark types (this device wins a value both changed; of two times the later one stays).
 //   anything else  this device's copy is sent (notes, settings, marks.md: GitHub keeps the other version in
 //                  its history).
+// A later change to any other file supersedes an earlier queued one.
 // A deletion that meets a newer version of a marks file or library.json is dropped (theirs kept). Up to 8
 // tries per change.
+// A save whose answer never came may have landed: the next one first asks GitHub whether its commit is in the
+// branch, and then does not do its changes again (_sent, _arrived).
 // Offline (fetch fails, or the browser says offline, or GitHub answers 5xx) the queue waits; it is sent when
 // the browser fires "online", or on a backoff timer (2 s doubling to 60 s). 401/403/404 stop the flusher with
 // lastError "denied" until the page is opened again with a working token.
@@ -56,6 +59,7 @@ const b64 = (bytes) => {
 };
 const unb64 = (s) => Uint8Array.from(atob(String(s).replace(/\s/g, "")), (c) => c.charCodeAt(0));
 const encPath = (p) => p.split("/").map(encodeURIComponent).join("/");
+const equal = (a, b) => a === b || (a.length === b.length && a.every((x, i) => x === b[i]));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** Git's blob sha of some bytes: sha1("blob <length>\0" + bytes). */
 async function gitBlobSha(bytes) {
@@ -96,15 +100,17 @@ const byId = (list) => new Map((Array.isArray(list) ? list : []).filter((m) => m
 /** Merge marks files (parsed objects) three ways by mark id; base may be null (unknown). Exported for tests. */
 export function mergeMarksFiles(base, theirs, ours) {
   const stampOf = (m) => String(m.edited || m.updated || m.modified || m.created || "");
-  const tm = byId(theirs?.marks), bm = byId(base?.marks);
-  const out = merge3(bm, tm, byId(ours?.marks), (t, o, id) => {
+  // a number GitHub's copy gave a mark is no change of the mark
+  const tm = byId(theirs?.marks), as = (list) => new Map([...byId(list)].map(([id, m]) => [id, tm.get(id)?.num !== undefined ? { ...m, num: tm.get(id).num } : m]));
+  const bm = as(base?.marks);
+  const out = merge3(bm, tm, as(ours?.marks), (t, o, id) => {
     // field by field; the later edit wins a field both changed; the number stays as GitHub has it
     const m = stampOf(o) >= stampOf(t) ? mergeDicts(bm.get(id), t, o) : mergeDicts(bm.get(id), o, t);
     if (t.num !== undefined) m.num = t.num;
     return m;
   }).map(([, v]) => v);
-  // a mark only ours added keeps its number unless another mark has it already
-  const added = out.filter((m) => !tm.has(m.id) && !bm.has(m.id));
+  // a mark GitHub's copy does not have keeps its number unless another mark has it already
+  const added = out.filter((m) => !tm.has(m.id));
   const used = new Set(out.filter((m) => !added.includes(m)).map((m) => m.num));
   let next = out.reduce((a, m) => Math.max(a, Number(m.num) || 0), 0);
   for (const m of added) { if (used.has(m.num)) m.num = ++next; used.add(m.num); }
@@ -156,6 +162,14 @@ function mergeValues(b, t, o, key) {
   return o;
 }
 
+/** What GitHub no longer has and this device deleted too stays away: only its own earlier changes brought it back. */
+function leave(all, was, ours, there) {
+  const gone = (now, before, theirs) => (k) => before && k in before && !(k in (now || {})) && !(k in (theirs || {}));
+  const ids = (x) => Object.fromEntries(byId(x?.marks));
+  if (isDict(all.items)) { const out = gone(ours?.items, was?.items, there?.items); for (const k of Object.keys(all.items)) if (out(k)) delete all.items[k]; }
+  if (Array.isArray(all.marks)) { const out = gone(ids(ours), ids(was), ids(there)); all.marks = all.marks.filter((m) => !out(m.id)); }
+}
+
 export class GitHubFS {
   constructor({ owner, repo, branch = "main", token, apiBase = "https://api.github.com", root = "", name, queueDb, flushDelayMs = 1000 } = {}) {
     if (!owner || !repo) throw new FsError("A GitHub library needs an owner and a repository.", { code: "invalid" });
@@ -174,8 +188,10 @@ export class GitHubFS {
     this.cacheDb = `pm-gh-cache:${owner}/${repo}:${branch}`; // this browser's copy: file list and blobs by sha
     this._there = new Set();         // shas of blobs GitHub has: in a file list, or sent before
     this.headCommit = null;     // the branch commit the file list was read at
-    this.served = new Map();   // path -> what the page last read: {sha, data?} or {local: queued change id}
-    this.queue = [];           // [{id, op: "put"|"del", path, data?}], oldest first; mirrored in IndexedDB
+    this.served = new Map();   // path -> the copy the page holds, read or written last: its bytes for a file that can be merged, else its sha
+    this._sums = new Map();    // path -> {of, data}: the last sum of _sum(), `of` names what went into it
+    this._landings = 0;        // saves of this page that reached GitHub
+    this.queue = [];           // [{id, op: "put"|"del", path, data?, made?}], oldest first; mirrored in IndexedDB
     this.loadedAt = 0;
     this._refreshP = null;
     this._flushP = null;
@@ -256,6 +272,7 @@ export class GitHubFS {
     if (this._refreshP) return this._refreshP;
     this._refreshP = (async () => {
       try {
+        const landings = this._landings;
         const ref = await this._call("GET", `git/ref/heads/${encodeURIComponent(this.branch)}`);
         const commit = ref.object && ref.object.sha;
         if (commit && commit === this.headCommit) { this.loadedAt = Date.now(); this._emit({ online: true }); return; }
@@ -267,6 +284,7 @@ export class GitHubFS {
           remote.set(e.path.slice(pre.length), { sha: e.sha, size: e.size });
         }
         if (j.truncated) console.warn("Fermivie GitHub: the file list was truncated by GitHub (over 100,000 files).");
+        if (landings !== this._landings) return;       // a save of this page landed meanwhile: its list is the newer one
         this.remote = remote;
         this.headCommit = commit || null;
         this.loadedAt = Date.now();
@@ -285,6 +303,40 @@ export class GitHubFS {
   async latest() {
     try { await this.refresh(true); return true; } catch (e) { if (e instanceof Offline) return false; throw this._fsErr(e, ""); }
   }
+  /** GitHub's copy (`start`: bytes, or null) with these queued changes to the file done to it. -> bytes, or null for no file */
+  async _sum(path, start, ops, sending = false) {
+    const merger = this._mergerFor(path);
+    let now = start;
+    for (const q of ops) {
+      if (!merger) { now = q.op === "put" ? q.data : null; continue; }
+      const made = q.made !== undefined ? q.made : q.base ? await this._blob(q.base).catch((err) => { if (sending && err instanceof Offline) throw err; return null; }) : null;
+      if (q.op === "del") { if (!now || !made || equal(now, made)) now = null; continue; }          // changed elsewhere: the newer copy stays
+      if (!now || equal(now, q.data) || (made && equal(now, made))) { now = q.data; continue; }
+      try {
+        const read = (x) => x && parseLibJson(fromUtf8(x)), was = read(made), ours = read(q.data), all = merger(was, read(now), ours);
+        if (q !== ops[0]) leave(all, was, ours, read(start));
+        now = dumpLibJson(all); this.state.conflictsMerged++;
+      }
+      catch (err) { console.warn("Fermivie GitHub: couldn't merge, keeping this device's copy", path, err); now = q.data; }
+    }
+    return now;
+  }
+  /** What the page sees of a file with queued changes. */
+  async _seen(path) {
+    for (;;) {
+      const ops = this.queue.filter((q) => q.path === path), sha = this.remote.get(path)?.sha, of = [sha, ...ops.map((q) => q.id)].join();
+      if (this._sums.get(path)?.of === of) return this._sums.get(path).data;
+      let start = null, known = true;
+      if (sha && this._mergerFor(path)) {
+        try { start = await this._blob(sha); }
+        catch (err) { if (!(err instanceof Offline) || !ops.length) throw err; start = ops[0].made ?? null; known = false; }      // not read yet, and offline
+      }
+      const data = await this._sum(path, start, ops);
+      if (this.remote.get(path)?.sha !== sha || of !== [sha, ...this.queue.filter((q) => q.path === path).map((q) => q.id)].join()) continue;      // something came or went meanwhile
+      if (known) this._sums.set(path, { of, data });
+      return data;
+    }
+  }
   // the view = GitHub's files, then every queued change on top, in order
   _rebuildView() {
     const old = this.view, view = new Map();
@@ -293,7 +345,8 @@ export class GitHubFS {
       view.set(p, { sha: r.sha, size: r.size, mtime: o && o.sha === r.sha ? o.mtime : Date.now() });
     }
     for (const q of this.queue) {
-      if (q.op === "put") view.set(q.path, { local: q.id, size: q.data.length, mtime: q.mtime });
+      const sha = this.remote.get(q.path)?.sha, o = old.get(q.path);
+      if (q.op === "put") view.set(q.path, { local: q.id, on: sha, size: q.data.length, mtime: o?.local === q.id && o.on !== sha ? Date.now() : o?.local === q.id ? o.mtime : q.mtime });
       else view.delete(q.path);
     }
     this.view = view;
@@ -355,29 +408,51 @@ export class GitHubFS {
   async _loadQueue() {
     const ops = (await this._idb("readonly", (s) => s.getAll())) || [];
     ops.sort((a, b) => a.id - b.id);
+    const before = new Map();                                    // queued by an earlier version of the app, which kept `base`, and in `baseData` the copy read
+    for (const q of ops) {
+      if (q.made === undefined && this._mergerFor(q.path)) { if (q.baseData) q.made = q.baseData; else if (!q.base && before.has(q.path)) q.made = before.get(q.path); }          // one of the same path before it may be another tab's
+      before.set(q.path, q.op === "put" ? q.data : null);
+    }
     this.queue = ops;
-    this._seq = ops.length ? ops[ops.length - 1].id : 0;
+    this._stored = new WeakSet(ops);           // those that are in IndexedDB
+    this._sent = await this._cget("meta", "sent").catch(() => null) || null;
+    this._seq = Math.max(0, ...ops.map((q) => q.id), ...(this._sent?.ids || []));          // no new change gets the number of one that was sent
   }
   async _enqueue(op) {
-    // the version this change was made on: an earlier queued change to the path passes its base on
-    const prev = [...this.queue].reverse().find((q) => q.path === op.path);
-    const seen = this.served.get(op.path);
-    if (prev) { op.base = prev.base; if (prev.baseData) op.baseData = prev.baseData; }
-    else if (seen && seen.sha !== undefined) { op.base = seen.sha; if (seen.data) op.baseData = seen.data; }
-    else op.base = this.remote.get(op.path)?.sha || null;
-    op.id = Math.max(this._seq || 0, Date.now() * 1000) + 1;
+    const held = this.served.get(op.path), last = this.queue.findLast((q) => q.path === op.path), merges = Boolean(this._mergerFor(op.path));
+    if (merges) {
+      if (held !== undefined) op.made = held;
+      else if (last) op.made = last.op === "put" ? last.data : null;
+      else op.base = this.remote.get(op.path)?.sha || null;           // never read here
+      this.served.set(op.path, op.op === "put" ? op.data : null);
+    }
+    // a change right after one that still waits: the two are one
+    const joins = last && !last.sending && !this._sent?.ids.includes(last.id) && last.op === "put" && op.op === "put" && (!merges || (op.made && equal(op.made, last.data)));
+    const alone = op.made;
+    if (joins && merges) { if (last.made === undefined) { delete op.made; op.base = last.base; } else op.made = last.made; }
+    op.id = Math.max(this._seq || 0, Date.now() * 1000) + 1 + Math.floor(Math.random() * 900);          // another tab may write in the same ms
     this._seq = op.id;
     op.mtime = Date.now();
-    await this._idb("readwrite", (s) => s.put(op));
-    this.queue.push(op);
-    if (op.op === "put") this.view.set(op.path, { local: op.id, size: op.data.length, mtime: op.mtime });
+    const before = this.queue;
+    this.queue = [...(joins ? before.filter((q) => q !== last) : before), op];           // before anything is waited for: a save under way ends in between
+    if (op.op === "put") this.view.set(op.path, { local: op.id, on: this.remote.get(op.path)?.sha, size: op.data.length, mtime: op.mtime });
     else this.view.delete(op.path);
+    try {
+      await this._idb("readwrite", (s) => {
+        if (!joins) return s.put(op);
+        const there = s.getKey(last.id);          // gone: another tab has sent it, and this change goes by itself
+        there.onsuccess = () => { if (there.result === undefined && merges) { op.made = alone; delete op.base; } s.put(op); s.delete(last.id); };
+      });
+      this._stored.add(op);
+    }
+    catch (err) {
+      this.queue = this.queue.flatMap((q) => (q !== op ? [q] : joins ? [last] : []));
+      if (merges && this.served.get(op.path) === (op.op === "put" ? op.data : null)) { if (held === undefined) this.served.delete(op.path); else this.served.set(op.path, held); }
+      this._rebuildView();
+      throw err;
+    }
     this._emit();
     if (!this._flushP) this._schedule();
-  }
-  async _dequeue(op) {
-    await this._idb("readwrite", (s) => s.delete(op.id));
-    this.queue = this.queue.filter((q) => q.id !== op.id);
   }
 
   // ---- flushing --------------------------------------------------------------------------------
@@ -442,14 +517,42 @@ export class GitHubFS {
       if (!denied) setTimeout(() => { this.state.lastError = ""; this.kick(); }, 30000);
     }
   }
+  /** What another tab of this browser has sent since is not sent again from here. */
+  async _dropSentElsewhere() {
+    const kept = await this._idb("readonly", (st) => st.getAllKeys()).then((ids) => new Set(ids), () => null);
+    if (!kept || !this.queue.some((q) => this._stored.has(q) && !kept.has(q.id))) return;
+    this.queue = this.queue.filter((q) => !this._stored.has(q) || kept.has(q.id));
+    this._head = null;
+    this._rebuildView();
+    await this.refresh(true);
+  }
   async _commitBatch() {
+    await this._dropSentElsewhere();
+    if (!this.queue.length) return;
     const batch = this.queue.slice();
-    // the last change per path is sent; the earlier ones are in it (it inherited their base)
+    for (const q of batch) q.sending = true;
+    try { await this._send(batch); } finally { for (const q of batch) delete q.sending; }
+  }
+  /** Whether a save whose answer never came is in GitHub's history: its changes are not done a second time. */
+  async _arrived(commit) {
+    if (!commit) return false;
+    try { return ["ahead", "identical"].includes((await this._call("GET", `compare/${commit}...${encodeURIComponent(this.branch)}?per_page=1`)).status); }
+    catch (e) { if (e instanceof HttpError && (e.status === 404 || e.status === 422)) return false; throw e; }
+  }
+  async _send(queued) {
+    let batch = queued, fast = false;
+    const there = this._there, sent = this._sent && queued.some((q) => this._sent.ids.includes(q.id)) ? this._sent : null;
+    let done = sent?.done || [];                 // of a save before that one
+    if (sent) {
+      this._head = null;
+      if (await this._arrived(sent.commit)) done = sent.ids;
+      batch = queued.filter((q) => !done.includes(q.id));
+    }
+    // each path is sent once, for its last change
     const last = new Map();
     for (const op of batch) last.set(op.path, op);
     const ops = [...last.values()];
-    const dataOf = new Map(ops.map((op) => [op, op.data])), there = this._there;
-    let fast = false;
+    const dataOf = new Map(ops.map((op) => [op, op.data]));
     for (let tries = 0; tries < MAX_TRIES; tries++) {
       // fast path: the head this device committed last is still the head (one device saving): no reads, 3 calls.
       // If another device moved the branch, the PATCH fails and the next round reads the new head.
@@ -465,26 +568,16 @@ export class GitHubFS {
         tj = await this._call("GET", `git/trees/${head}?recursive=1`);
         for (const e of tj.tree || []) if (e.type === "blob") theirs.set(e.path, { sha: e.sha, size: e.size });
       }
-      const parse = async (s) => (s ? parseLibJson(fromUtf8(await this._blob(s))) : null);
       const entries = [], skip = new Set();
       for (const { sha } of theirs.values()) there.add(sha);
       for (const op of ops) {
         const full = this._full(op.path), cur = theirs.get(full), curSha = cur ? cur.sha : null;
-        const baseSha = op.base !== undefined ? op.base : (this.remote.get(op.path)?.sha || null);
-        const merger = this._mergerFor(op.path);
+        const merger = this._mergerFor(op.path), start = merger && cur ? await this._blob(curSha) : null;
+        const data = await this._sum(op.path, start, batch.filter((q) => q.path === op.path), true);
         if (op.op === "del") {
-          if (!cur) { skip.add(op); continue; }
-          if (curSha !== baseSha && merger) { skip.add(op); continue; }   // changed elsewhere: keep the newer copy
-          entries.push({ path: full, mode: "100644", type: "blob", sha: null });
+          if (cur && !data) entries.push({ path: full, mode: "100644", type: "blob", sha: null });
+          else skip.add(op);                       // not there, or changed elsewhere: the newer copy stays
           continue;
-        }
-        let data = op.data;
-        if (cur && (curSha !== baseSha || op.baseData) && merger) {
-          try {
-            const base = op.baseData ? parseLibJson(fromUtf8(op.baseData)) : await parse(baseSha).catch(() => null);
-            data = dumpLibJson(merger(base, await parse(curSha), parseLibJson(fromUtf8(op.data))));
-            this.state.conflictsMerged++;
-          } catch (err) { if (err instanceof Offline) throw err; console.warn("Fermivie GitHub: couldn't merge, keeping this device's copy", op.path, err); }
         }
         dataOf.set(op, data);
         let text = null;
@@ -503,12 +596,15 @@ export class GitHubFS {
         const n = entries.length;
         const c = await this._call("POST", "git/commits", { body: { message: n === 1 ? `Fermivie: ${entries[0].path}` : `Fermivie: ${n} files`,
           tree: tree.sha, parents: [head] } });
+        this._sent = { commit: c.sha, ids: queued.map((q) => q.id), done };
+        await this._cput("meta", "sent", this._sent).catch(() => {});
         try {
           await this._call("PATCH", `git/refs/heads/${encodeURIComponent(this.branch)}`, { body: { sha: c.sha, force: false } });
           newHead = c.sha; newTree = tree.sha;
         } catch (e) {
           if (e instanceof HttpError && (e.status === 422 || e.status === 409)) {   // the branch moved: redo on the new head
             this._head = null;
+            this._sent = { ...this._sent, commit: "" };
             if (tries > 0) await sleep(50 + Math.random() * 200 * tries);
             continue;
           }
@@ -522,20 +618,27 @@ export class GitHubFS {
       for (const op of ops) {
         if (skip.has(op) && op.op === "put") continue;
         if (op.op === "del") { if (!skip.has(op)) remote.delete(op.path); continue; }
-        const data = dataOf.get(op);
-        remote.set(op.path, { sha: await gitBlobSha(data), size: data.length });
+        const data = dataOf.get(op), sha = await gitBlobSha(data);
+        remote.set(op.path, { sha, size: data.length });
+        this.cache.set(sha, data);
+        if (data.length <= CACHE_MAX) this._cput("blobs", sha, data).catch(() => {});
       }
+      // from here to the new view nothing is waited for: GitHub's list holds these changes, so the queue lets them go
+      const news = !fast;
+      this._landings++;
+      this._sums.clear();
       this.remote = remote;
+      this.queue = this.queue.filter((q) => !queued.includes(q));
+      for (const op of ops) if (!this._mergerFor(op.path)) this.served.set(op.path, remote.get(op.path)?.sha);
       this.loadedAt = Date.now();
       this._head = newHead; this._headTree = newTree;
       this._headTreeFiles = new Map([...theirs].filter(([p]) => !p.startsWith(pre)));
       for (const [p, v] of remote) this._headTreeFiles.set(pre + p, v);
-      for (const op of ops) if (op.op === "put") await this._landed(op, this.remote.get(op.path).sha, dataOf.get(op));
       this.headCommit = newHead;   // this browser's copy follows our own commit, so a reopen starts from it
       this._cput("meta", "tree", { commit: newHead, remote: [...this.remote] }).catch(() => {});
-      for (const op of batch) await this._dequeue(op);
       this._rebuildView();
-      if (!fast) this._changed();
+      if (news) this._changed();
+      for (const op of queued) await this._idb("readwrite", (st) => st.delete(op.id));
       this.stats.commits = (this.stats.commits || 0) + (entries.length ? 1 : 0);
       return;
     }
@@ -562,31 +665,6 @@ export class GitHubFS {
       if (kept.has(path.split("/")[1]) || written.has(path)) continue;
       entries.push({ path: this._full(path), mode: "100644", type: "blob", sha });
       theirs.set(this._full(path), { sha, size });
-    }
-  }
-  // Later changes to the same path, queued while this one was on its way, were made on top of this one: their
-  // base becomes the landed sha, and if the landed copy was a merge, the merge is carried into them.
-  async _landed(op, sha, bytes) {
-    this.remote.set(op.path, { sha, size: bytes.length });
-    this.cache.set(sha, bytes);
-    if (bytes.length <= CACHE_MAX) this._cput("blobs", sha, bytes).catch(() => {});
-    const v = this.view.get(op.path);
-    if (v && v.local === op.id) this.view.set(op.path, { sha, size: bytes.length, mtime: bytes === op.data ? v.mtime : Date.now() });
-    const sv = this.served.get(op.path);
-    if (sv && sv.local === op.id) this.served.set(op.path, bytes === op.data ? { sha } : { sha, data: op.data });
-    const merger = this._mergerFor(op.path);
-    for (const q of this.queue) {
-      if (q === op || q.path !== op.path) continue;
-      q.base = sha;
-      delete q.baseData;
-      if (q.op === "put" && bytes !== op.data && merger) {
-        try {
-          q.data = dumpLibJson(merger(parseLibJson(fromUtf8(op.data)), parseLibJson(fromUtf8(bytes)), parseLibJson(fromUtf8(q.data))));
-          const lv = this.view.get(q.path);
-          if (lv && lv.local === q.id) this.view.set(q.path, { local: q.id, size: q.data.length, mtime: Date.now() });
-        } catch (err) { console.warn("Fermivie GitHub: couldn't carry a merge forward", q.path, err); }
-      }
-      await this._idb("readwrite", (st) => st.put(q));
     }
   }
   _mergerFor(path) {
@@ -643,19 +721,20 @@ export class GitHubFS {
       if (this._isDir(p)) throw new FsError("Is a folder", { code: "is-dir", path });
       return null;
     }
+    const merges = Boolean(this._mergerFor(p));
     if (v.local) {
-      const q = this.queue.find((x) => x.id === v.local);
-      if (q) { if (note) this.served.set(p, { local: q.id }); return q.data.slice(); }
+      const b = await this._seen(p);
+      if (note && merges) this.served.set(p, b);
+      return b && b.slice();
     }
     try {
       const b = await this._blob(v.sha);
-      if (note) this.served.set(p, { sha: v.sha });
+      if (note) this.served.set(p, merges ? b : v.sha);
       return b.slice();
     } catch (e) {
       // offline and GitHub has a newer copy this device never read: give the copy it read last (its changes
       // are then sent against that version and merged)
-      const sv = this.served.get(p);
-      const old = sv && (sv.data || (sv.sha && this.cache.get(sv.sha)));
+      const held = this.served.get(p), old = typeof held === "string" ? this.cache.get(held) : held;
       if (e instanceof Offline && old) return old.slice();
       throw this._fsErr(e, path);
     }
