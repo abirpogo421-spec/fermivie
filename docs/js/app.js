@@ -179,6 +179,12 @@ async function catchUp() {
     }
   } finally { catching = false; }
 }
+let toldRefused = false;
+window.addEventListener("fermivie-save-refused", () => {
+  if (toldRefused) return;
+  toldRefused = true;
+  ui.toast("GitHub refused to save. Your changes are kept in this browser only, and new versions may not show. Check this site's GitHub token.", { error: true, ms: 30000 });
+});
 window.addEventListener("fermivie-library-changed", () => { behind = true; catchUp(); });
 // a link to a PDF this list doesn't have: ask the storage for its newest list before saying it is gone
 async function findNewest(has, wanted) {

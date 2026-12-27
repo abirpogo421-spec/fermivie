@@ -438,6 +438,7 @@ export class GitHubFS {
       const denied = e.status === 401 || e.status === 403 || e.status === 404;
       this._emit({ lastError: denied ? "denied" : (e.message || String(e)) });
       console.warn("Fermivie GitHub: changes could not be saved:", e);
+      if (denied && globalThis.dispatchEvent && globalThis.Event) globalThis.dispatchEvent(new Event("fermivie-save-refused"));
       if (!denied) setTimeout(() => { this.state.lastError = ""; this.kick(); }, 30000);
     }
   }
