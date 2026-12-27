@@ -137,13 +137,15 @@ export const store = {
   // what another device or program added since: read again when the window comes to the front and once a minute
   // while it is in front; never while something is being typed, or while a view holds it (an unsaved mark)
   holds: new Set(),
+  // -> true: drawn again, false: nothing new, null: not now (busy, or something is being typed)
   async refresh() {
     const quiet = () => !typing() && !writing && !dragging && ![...store.holds].some((f) => f());
-    if (!store.loaded || refreshing || !quiet()) return false;
+    if (!store.loaded || refreshing || !quiet()) return null;
     refreshing = true;
     try {
       const before = signature(store.lib), j = await api.library();
-      if (!j.library || !j.library.items || signature(j.library) === before || signature(store.lib) !== before || !quiet()) return false;
+      if (!j.library || !j.library.items || signature(j.library) === before) return false;
+      if (signature(store.lib) !== before || !quiet()) return null;
       store.lib = j.library;
       if (!store.lib.projects) store.lib.projects = [];
       store.stats = j.stats || {};
@@ -163,6 +165,8 @@ export const store = {
     const s = store.stats[key]; if (!s) return { question: 0, remark: 0, explain: 0, total: 0 };
     return (att ? s.perAttachment && s.perAttachment[att] : s.marks) || { question: 0, remark: 0, explain: 0, total: 0 };
   },
+  // the PDFs of a paper for a menu, newest first (added at the same time: in their own order)
+  versions(it) { return [...((it && it.attachments) || [])].sort((a, b) => String(b.added || "").localeCompare(String(a.added || ""))); },
   primaryAtt(it) {
     if (!it || !it.attachments || !it.attachments.length) return null;
     return it.attachments.find((a) => a.key === it.primary) || it.attachments[0];

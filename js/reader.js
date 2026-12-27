@@ -98,11 +98,11 @@ export function mountReader(root, ctx) {
   };
   function fillVersions(it, att) {
     $("journalBtn").hidden = !journal.canGet(it);
-    const sel = $("docSelect"), now = JSON.stringify((it.attachments || []).map((a) => [a.key, a.label || a.file || a.key]));
+    const sel = $("docSelect"), list = store.versions(it), now = JSON.stringify(list.map((a) => [a.key, a.label || a.file || a.key]));
     if (sel.dataset.shows === now && sel.value === att) return;      // an open menu stays open
     sel.dataset.shows = now;
     sel.textContent = "";
-    (it.attachments || []).forEach((a) => { const o = el("option", null, a.label || a.file || a.key); o.value = a.key; sel.appendChild(o); });
+    list.forEach((a) => { const o = el("option", null, a.label || a.file || a.key); o.value = a.key; sel.appendChild(o); });
     sel.value = att;
     sel.hidden = (it.attachments || []).length < 2;
   }

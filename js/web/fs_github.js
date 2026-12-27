@@ -274,10 +274,13 @@ export class GitHubFS {
         this._rebuildView();
         this._prefetch();
         this._emit({ online: true });
+        this._changed();
       } finally { this._refreshP = null; }
     })();
     return this._refreshP;
   }
+  /** The list now holds a commit made elsewhere: the app reads the library again (app.js). */
+  _changed() { if (globalThis.dispatchEvent && globalThis.Event) globalThis.dispatchEvent(new Event("fermivie-library-changed")); }
   /** Asks GitHub for the newest list. -> false when it can't be reached */
   async latest() {
     try { await this.refresh(true); return true; } catch (e) { if (e instanceof Offline) return false; throw this._fsErr(e, ""); }
@@ -445,11 +448,13 @@ export class GitHubFS {
     for (const op of batch) last.set(op.path, op);
     const ops = [...last.values()];
     const dataOf = new Map(ops.map((op) => [op, op.data])), there = this._there;
+    let fast = false;
     for (let tries = 0; tries < MAX_TRIES; tries++) {
       // fast path: the head this device committed last is still the head (one device saving): no reads, 3 calls.
       // If another device moved the branch, the PATCH fails and the next round reads the new head.
       let head, tj, theirs = new Map();
-      if (tries === 0 && this._head && this._headTreeFiles) {
+      fast = tries === 0 && !!(this._head && this._headTreeFiles);
+      if (fast) {
         head = this._head;
         tj = { sha: this._headTree };
         theirs = new Map(this._headTreeFiles);
@@ -529,6 +534,7 @@ export class GitHubFS {
       this._cput("meta", "tree", { commit: newHead, remote: [...this.remote] }).catch(() => {});
       for (const op of batch) await this._dequeue(op);
       this._rebuildView();
+      if (!fast) this._changed();
       this.stats.commits = (this.stats.commits || 0) + (entries.length ? 1 : 0);
       return;
     }

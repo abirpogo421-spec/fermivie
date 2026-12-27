@@ -1115,7 +1115,7 @@ export function mountLibrary(rootEl, ctx) {
   function itemMenu(keys, at) {
     if (!keys.length) return;
     const one = keys.length === 1 ? store.item(keys[0]) : null;
-    const atts = one ? one.attachments || [] : [];
+    const atts = store.versions(one);
     const anyUnread = keys.some((k) => (store.item(k) || {}).read !== "read");
     const items = [];
     if (isTrash()) {
@@ -1566,7 +1566,7 @@ export function mountLibrary(rootEl, ctx) {
     const file = h("input", { type: "file", accept: "application/pdf,.pdf", hidden: true });
     const s = section("Attachments", "ip-atts");
     const list = el("div", "ip-att-list");
-    const atts = it.attachments || [];
+    const atts = store.versions(it);
     if (!atts.length) list.append(el("div", "ip-empty ip-pad", "No PDF yet."));
     for (const a of atts) {
       const m = store.markCounts(it.key, a.key);

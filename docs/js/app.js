@@ -166,6 +166,31 @@ function showView(name) {
   v[1].hidden = false;
   v[0].show();
 }
+// The library opens from this browser's saved copy while GitHub is still being asked, so a list made elsewhere
+// can arrive at any moment, also before the first list is drawn: draw it as soon as nothing is in the way.
+let behind = false, catching = false;
+async function catchUp() {
+  if (catching) return;
+  catching = true;
+  try {
+    while (behind) {
+      behind = false;
+      if (await store.refresh() === null) { behind = true; await new Promise((f) => setTimeout(f, 500)); }
+    }
+  } finally { catching = false; }
+}
+window.addEventListener("fermivie-library-changed", () => { behind = true; catchUp(); });
+// a link to a PDF this list doesn't have: ask the storage for its newest list before saying it is gone
+async function findNewest(has, wanted) {
+  if (!api.newest) { await store.refresh(); return; }
+  const slow = setTimeout(() => { if (wanted()) ui.toast("Looking for this PDF in the newest library…"); }, 600);
+  try { await api.newest(); } catch (e) { console.warn("newest library:", e.message); }
+  clearTimeout(slow);
+  for (let i = 0; i < 25 && wanted() && !has(); i++) {
+    if (await store.refresh() === false) return;
+    if (!has()) await new Promise((f) => setTimeout(f, 200));
+  }
+}
 async function applyRoute() {
   if (!routing) return;
   const r = parseHash(location.hash);
@@ -181,8 +206,9 @@ async function applyRoute() {
   if (nextActive !== active) { ui.closeMenus(); ui.closePopover(); }
   routeHash = location.hash;
   if (r.name === "read") {
-    const it = store.item(r.key);
-    if (!it || !(it.attachments || []).some((a) => a.key === r.att)) { ui.toast("That PDF isn't in the library any more.", { error: true }); go(lastLibRoute); return; }
+    const has = () => ((store.item(r.key) || {}).attachments || []).some((a) => a.key === r.att);
+    if (!has()) { await findNewest(has, () => seq === routeSeq); if (seq !== routeSeq) return; }
+    if (!has()) { ui.toast("That PDF isn't in the library any more.", { error: true }); go(lastLibRoute); return; }
     if (!tabs.some((t) => t.key === r.key && t.att === r.att)) { tabs.push({ key: r.key, att: r.att }); }
     activate(r.key + "/" + r.att);
     showView("reader");

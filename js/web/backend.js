@@ -270,6 +270,11 @@ export async function createBrowserApi(storage, opts = {}) {
     getSettings: () => call("GET", "/api/settings"),
     putSettings: (b) => call("PUT", "/api/settings", b),
     library: () => call("GET", "/api/library"),
+    // the list as the storage has it now; an unsent change covers the new list until it is merged and sent (up to 20 s)
+    newest: async () => {
+      if (typeof fs.latest !== "function" || !(await fs.latest())) return;
+      if (fs.status().pending) await Promise.race([fs.synced(), new Promise((f) => setTimeout(f, 20000))]);
+    },
     import: (input, project) => call("POST", "/api/import", { input, project: project || undefined }),
     importFile: (file, project) => call("POST", "/api/import/file?" + qs({ name: file.name, project }), file),
     createItem: (meta, project) => call("POST", "/api/items", { meta, project: project || undefined }),
