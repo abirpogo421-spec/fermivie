@@ -72,6 +72,12 @@ async function withStartSections(p) {
   return p;
 }
 
+let refreshing = false, writing = 0, dragging = false;
+addEventListener("dragstart", () => { dragging = true; }, true);
+for (const ev of ["dragend", "mousemove"]) addEventListener(ev, () => { dragging = false; }, true);   // no dragend when the dragged row was redrawn
+const signature = (lib) => { const it = lib.items || {}; return JSON.stringify([Object.keys(it).sort().map((k) => it[k]), lib.projects || [], lib.markTypes || []]); };
+const typing = () => { const e = document.activeElement; return !!e && (e.isContentEditable || e.tagName === "TEXTAREA" || (e.tagName === "INPUT" && !/^(checkbox|radio|button|range)$/.test(e.type))); };
+
 export const store = {
   lib: { items: {}, projects: [] },
   stats: {},
@@ -127,6 +133,24 @@ export const store = {
     store.loaded = true;
     store.emit("library");
     return store.lib;
+  },
+  // what another device or program added since: read again when the window comes to the front and once a minute
+  // while it is in front; never while something is being typed, or while a view holds it (an unsaved mark)
+  holds: new Set(),
+  async refresh() {
+    const quiet = () => !typing() && !writing && !dragging && ![...store.holds].some((f) => f());
+    if (!store.loaded || refreshing || !quiet()) return false;
+    refreshing = true;
+    try {
+      const before = signature(store.lib), j = await api.library();
+      if (!j.library || !j.library.items || signature(j.library) === before || signature(store.lib) !== before || !quiet()) return false;
+      store.lib = j.library;
+      if (!store.lib.projects) store.lib.projects = [];
+      store.stats = j.stats || {};
+      store.emit("library");
+      return true;
+    } catch (_) { return false; }      // offline: the next one finds it
+    finally { refreshing = false; }
   },
 
   item(key) { return store.lib.items[key] || null; },
@@ -192,8 +216,8 @@ export const store = {
     return j.items;
   },
   async createProject(name, parent) {
-    const j = await api.createProject(name, parent); await withStartSections(j.project); store.lib.projects.push(j.project); store.emit("library");
-    undoLog.record({ label: `creating “${name}”`, undo: () => store.deleteProject(j.project.id), redo: async () => { const k = await api.createProject(name, parent); await withStartSections(k.project); store.lib.projects.push(k.project); store.emit("library"); } });
+    const j = await api.createProject(name, parent); await withStartSections(j.project); if (!store.project(j.project.id)) store.lib.projects.push(j.project); store.emit("library");
+    undoLog.record({ label: `creating “${name}”`, undo: () => store.deleteProject(j.project.id), redo: async () => { const k = await api.createProject(name, parent); await withStartSections(k.project); if (!store.project(k.project.id)) store.lib.projects.push(k.project); store.emit("library"); } });
     return j.project;
   },
   async renameProject(id, name) {
@@ -206,7 +230,9 @@ export const store = {
   async setProjectLayout(id, layout) {
     const p = store.project(id); if (!p) return;
     const old = { sections: clone(p.sections || null), placement: clone(p.placement || null) };
-    const j = await api.patchProject(id, layout); Object.assign(p, j.project); store.emit("layout", { id });
+    writing++;
+    let j; try { j = await api.patchProject(id, layout); } finally { writing--; }
+    Object.assign(store.project(id) || p, j.project); store.emit("layout", { id });
     undoLog.record({ label: "reordering the project", undo: () => store.setProjectLayout(id, { sections: old.sections || [], placement: old.placement || {} }), redo: () => store.setProjectLayout(id, layout) });
     return j.project;
   },

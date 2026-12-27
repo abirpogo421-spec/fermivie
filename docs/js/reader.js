@@ -98,7 +98,9 @@ export function mountReader(root, ctx) {
   };
   function fillVersions(it, att) {
     $("journalBtn").hidden = !journal.canGet(it);
-    const sel = $("docSelect");
+    const sel = $("docSelect"), now = JSON.stringify((it.attachments || []).map((a) => [a.key, a.label || a.file || a.key]));
+    if (sel.dataset.shows === now && sel.value === att) return;      // an open menu stays open
+    sel.dataset.shows = now;
     sel.textContent = "";
     (it.attachments || []).forEach((a) => { const o = el("option", null, a.label || a.file || a.key); o.value = a.key; sel.appendChild(o); });
     sel.value = att;
@@ -1623,6 +1625,8 @@ export function mountReader(root, ctx) {
   try { if (localStorage.getItem("pm2:rdside") === "1" && window.innerWidth >= 900) { $("side").hidden = false; $("sideBtn").setAttribute("aria-pressed", "true"); } } catch (_) {}
   $("panel").hidden = window.innerWidth < 900 ? true : panelPref === "0";
   syncPills();
+  store.on("library", () => { const it = cur && store.item(cur.key); if (it) { setTitleText(it); fillVersions(it, cur.att); } });
+  store.holds.add(() => draftDirty());
   store.on("item", ({ key }) => { if (cur && cur.key === key) { const it = store.item(key); if (it) { setTitleText(it); fillVersions(it, cur.att); } } });
 
   /* ================================================================ navigation + quick marking

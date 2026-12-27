@@ -827,6 +827,10 @@ renderTabs();
   renderTabs();
   routing = true;
   applyRoute();
+  const look = () => { if (document.visibilityState === "visible") store.refresh(); };
+  document.addEventListener("visibilitychange", look);
+  window.addEventListener("focus", look);
+  setInterval(look, 60000);
   // warm up the palette so the first ⌘K opens at once
   const idle = window.requestIdleCallback || ((f) => setTimeout(f, 300));
   idle(() => loadPalette());
